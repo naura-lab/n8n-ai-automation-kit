@@ -1,0 +1,252 @@
+{
+  "name": "Lead Qualifier to Google Sheets & Ops Alert",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "lead-intake",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "a101b202-c303-4d04-8e05-000000000001",
+      "name": "Inbound Lead Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [220, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.COMPANY_COMPANION_API_URL }}/v1/leads/validate",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.body || $json) }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "a101b202-c303-4d04-8e05-000000000002",
+      "name": "Validate & Deduplicate Lead",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.LLM_BASE_URL }}/chat/completions",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.LLM_API_KEY }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: 'openai/gpt-4o-mini', temperature: 0.1, response_format: { type: 'json_object' }, messages: [ { role: 'system', content: 'Return JSON with keys: score (0-100 int), tier (high|medium|low), summary (1 sentence), next_action (string).' }, { role: 'user', content: JSON.stringify($json.normalized_lead) } ] }) }}",
+        "options": {
+          "timeout": 25000
+        }
+      },
+      "id": "a101b202-c303-4d04-8e05-000000000003",
+      "name": "LLM JSON Classifier",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [700, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const validation = $('Validate & Deduplicate Lead').first().json;\nconst rawContent = $input.first().json.choices?.[0]?.message?.content || '{}';\nlet parsed;\ntry {\n  parsed = JSON.parse(rawContent);\n} catch (err) {\n  parsed = { score: 0, tier: 'low', summary: 'Parse fallback', next_action: 'manual_review' };\n}\nreturn [{\n  json: {\n    ...validation.normalized_lead,\n    fingerprint: validation.fingerprint,\n    is_duplicate: Boolean(validation.is_duplicate),\n    score: Number(parsed.score || 0),\n    tier: String(parsed.tier || 'low'),\n    summary: String(parsed.summary || ''),\n    next_action: String(parsed.next_action || 'review')\n  }\n}];"
+      },
+      "id": "a101b202-c303-4d04-8e05-000000000004",
+      "name": "Normalize Classification Output",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [940, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-not-dup",
+              "leftValue": "={{ $json.is_duplicate }}",
+              "rightValue": false,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            },
+            {
+              "id": "cond-score",
+              "leftValue": "={{ $json.score }}",
+              "rightValue": 70,
+              "operator": {
+                "type": "number",
+                "operation": "gte"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "a101b202-c303-4d04-8e05-000000000005",
+      "name": "Qualified & Unique Filter",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1180, 300]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "={{ $env.GOOGLE_SHEETS_LEAD_DOC_ID }}",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "QualifiedLeads",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {}
+        },
+        "options": {}
+      },
+      "id": "a101b202-c303-4d04-8e05-000000000006",
+      "name": "Append to Google Sheets",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [1440, 220]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.OPS_NOTIFICATION_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ event: 'qualified_lead', email: $json.email, score: $json.score, summary: $json.summary }) }}"
+      },
+      "id": "a101b202-c303-4d04-8e05-000000000007",
+      "name": "Send Qualified Lead Notification",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1680, 220]
+    },
+    {
+      "parameters": {},
+      "id": "a101b202-c303-4d04-8e05-000000000008",
+      "name": "Workflow Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [460, 560]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.OPS_NOTIFICATION_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ event: 'workflow_error', workflow: $json.workflow?.name, message: $json.execution?.error?.message }) }}"
+      },
+      "id": "a101b202-c303-4d04-8e05-000000000009",
+      "name": "Dispatch Error Alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [720, 560]
+    }
+  ],
+  "connections": {
+    "Inbound Lead Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate & Deduplicate Lead",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate & Deduplicate Lead": {
+      "main": [
+        [
+          {
+            "node": "LLM JSON Classifier",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "LLM JSON Classifier": {
+      "main": [
+        [
+          {
+            "node": "Normalize Classification Output",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Classification Output": {
+      "main": [
+        [
+          {
+            "node": "Qualified & Unique Filter",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Qualified & Unique Filter": {
+      "main": [
+        [
+          {
+            "node": "Append to Google Sheets",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Append to Google Sheets": {
+      "main": [
+        [
+          {
+            "node": "Send Qualified Lead Notification",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Workflow Error Trigger": {
+      "main": [
+        [
+          {
+            "node": "Dispatch Error Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false
+}

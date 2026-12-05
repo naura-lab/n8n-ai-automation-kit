@@ -1,0 +1,266 @@
+{
+  "name": "Polygon Watch-Only Stablecoin Payment Alert",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 2
+            }
+          ]
+        }
+      },
+      "id": "c301d402-e503-4f04-8a05-000000000001",
+      "name": "Poll Every 2 Minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [200, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.POLYGON_RPC_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_blockNumber\",\"params\":[]}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "c301d402-e503-4f04-8a05-000000000002",
+      "name": "Get Latest Polygon Block",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [430, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const latestHex = $input.first().json.result || '0x0';\nconst latestBlock = parseInt(latestHex, 16);\nconst fromBlock = Math.max(0, latestBlock - 90);\nconst rawWatchAddr = String($env.POLYGON_WATCH_ADDRESS || '').trim().toLowerCase();\nif (!/^0x[a-f0-9]{40}$/.test(rawWatchAddr)) {\n  throw new Error('POLYGON_WATCH_ADDRESS must be a public 42-char 0x address (watch-only).');\n}\nconst paddedRecipient = '0x' + rawWatchAddr.slice(2).padStart(64, '0');\n// ERC-20 Transfer(address,address,uint256) topic0 and Polygon native USDC + USDT contracts\nreturn [{\n  json: {\n    fromBlockHex: '0x' + fromBlock.toString(16),\n    toBlockHex: '0x' + latestBlock.toString(16),\n    transferTopic: '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef',\n    recipientTopic: paddedRecipient,\n    tokenContracts: [\n      '0x3c499c542cef5e3811e1192ce70d8cc03d5c3359',\n      '0xc2132d05d31c914a87c6611c10748aeb04b58e8f'\n    ]\n  }\n}];"
+      },
+      "id": "c301d402-e503-4f04-8a05-000000000003",
+      "name": "Build Watch-Only Log Filter",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [660, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.POLYGON_RPC_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'eth_getLogs', params: [{ fromBlock: $json.fromBlockHex, toBlock: $json.toBlockHex, address: $json.tokenContracts, topics: [$json.transferTopic, null, $json.recipientTopic] }] }) }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "id": "c301d402-e503-4f04-8a05-000000000004",
+      "name": "Query Public Polygon ERC20 Logs",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [900, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const logs = $input.first().json.result || [];\nconst items = [];\nfor (const log of logs) {\n  const rawUnits = BigInt(log.data || '0x0');\n  const amount = Number(rawUnits) / 1e6;\n  const tokenAddr = String(log.address || '').toLowerCase();\n  const symbol = tokenAddr === '0x3c499c542cef5e3811e1192ce70d8cc03d5c3359' ? 'USDC' : 'USDT';\n  const sender = '0x' + String(log.topics?.[1] || '').slice(-40);\n  items.push({\n    json: {\n      event_key: `${log.transactionHash}:${parseInt(log.logIndex || '0x0', 16)}`,\n      tx_hash: log.transactionHash,\n      block_number: parseInt(log.blockNumber || '0x0', 16),\n      token: symbol,\n      amount: amount,\n      from_address: sender\n    }\n  });\n}\nreturn items;"
+      },
+      "id": "c301d402-e503-4f04-8a05-000000000005",
+      "name": "Decode Incoming Transfers",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1140, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.COMPANY_COMPANION_API_URL }}/v1/dedup/check",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ namespace: 'polygon_transfer', event_key: $json.event_key }) }}",
+        "options": {
+          "timeout": 8000
+        }
+      },
+      "id": "c301d402-e503-4f04-8a05-000000000006",
+      "name": "Deduplicate Transfer Event",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1380, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-new-tx",
+              "leftValue": "={{ $json.is_duplicate }}",
+              "rightValue": false,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "c301d402-e503-4f04-8a05-000000000007",
+      "name": "New Transfer Only",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1600, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.COMPANY_COMPANION_API_URL }}/v1/webhooks/sign",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ payload: $('Decode Incoming Transfers').item.json }) }}",
+        "options": {
+          "timeout": 8000
+        }
+      },
+      "id": "c301d402-e503-4f04-8a05-000000000008",
+      "name": "Sign Alert Payload",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1820, 260]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.PAYMENT_ALERT_WEBHOOK_URL }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Webhook-Timestamp",
+              "value": "={{ String($json.timestamp) }}"
+            },
+            {
+              "name": "X-Signature-256",
+              "value": "={{ $json.signature }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "string",
+        "body": "={{ $json.canonical_body }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "c301d402-e503-4f04-8a05-000000000009",
+      "name": "Dispatch Signed Payment Webhook",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2060, 260]
+    }
+  ],
+  "connections": {
+    "Poll Every 2 Minutes": {
+      "main": [
+        [
+          {
+            "node": "Get Latest Polygon Block",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Latest Polygon Block": {
+      "main": [
+        [
+          {
+            "node": "Build Watch-Only Log Filter",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Watch-Only Log Filter": {
+      "main": [
+        [
+          {
+            "node": "Query Public Polygon ERC20 Logs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Query Public Polygon ERC20 Logs": {
+      "main": [
+        [
+          {
+            "node": "Decode Incoming Transfers",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Decode Incoming Transfers": {
+      "main": [
+        [
+          {
+            "node": "Deduplicate Transfer Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Deduplicate Transfer Event": {
+      "main": [
+        [
+          {
+            "node": "New Transfer Only",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "New Transfer Only": {
+      "main": [
+        [
+          {
+            "node": "Sign Alert Payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign Alert Payload": {
+      "main": [
+        [
+          {
+            "node": "Dispatch Signed Payment Webhook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false
+}

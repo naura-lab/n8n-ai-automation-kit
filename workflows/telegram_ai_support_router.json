@@ -1,0 +1,228 @@
+{
+  "name": "Telegram AI Support Intent Router & Escalation",
+  "nodes": [
+    {
+      "parameters": {
+        "updates": ["message"],
+        "additionalFields": {}
+      },
+      "id": "b201c302-d403-4e04-9f05-000000000001",
+      "name": "Telegram Message Trigger",
+      "type": "n8n-nodes-base.telegramTrigger",
+      "typeVersion": 1.1,
+      "position": [220, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.COMPANY_COMPANION_API_URL }}/v1/dedup/check",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ namespace: 'telegram_support', event_key: String($json.update_id) }) }}",
+        "options": {
+          "timeout": 8000
+        }
+      },
+      "id": "b201c302-d403-4e04-9f05-000000000002",
+      "name": "Check Update Idempotency",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [450, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-fresh-update",
+              "leftValue": "={{ $json.is_duplicate }}",
+              "rightValue": false,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "b201c302-d403-4e04-9f05-000000000003",
+      "name": "Skip Duplicate Updates",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [670, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.LLM_BASE_URL }}/chat/completions",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.LLM_API_KEY }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: 'openai/gpt-4o-mini', temperature: 0.1, response_format: { type: 'json_object' }, messages: [ { role: 'system', content: 'Classify support message into JSON: { intent: \"faq\" | \"escalate\", draft_reply: string, escalation_reason: string }.' }, { role: 'user', content: String($('Telegram Message Trigger').first().json.message?.text || '') } ] }) }}",
+        "options": {
+          "timeout": 25000
+        }
+      },
+      "id": "b201c302-d403-4e04-9f05-000000000004",
+      "name": "Classify Support Intent",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [900, 260]
+    },
+    {
+      "parameters": {
+        "jsCode": "const triggerData = $('Telegram Message Trigger').first().json;\nconst content = $input.first().json.choices?.[0]?.message?.content || '{}';\nlet parsed;\ntry {\n  parsed = JSON.parse(content);\n} catch (e) {\n  parsed = { intent: 'escalate', draft_reply: '', escalation_reason: 'json_parse_error' };\n}\nreturn [{\n  json: {\n    chat_id: triggerData.message?.chat?.id,\n    username: triggerData.message?.from?.username || 'unknown',\n    original_text: triggerData.message?.text || '',\n    intent: parsed.intent === 'faq' ? 'faq' : 'escalate',\n    draft_reply: String(parsed.draft_reply || 'A support engineer has been notified.'),\n    escalation_reason: String(parsed.escalation_reason || 'manual_triage')\n  }\n}];"
+      },
+      "id": "b201c302-d403-4e04-9f05-000000000005",
+      "name": "Parse Router Decision",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1130, 260]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-intent-faq",
+              "leftValue": "={{ $json.intent }}",
+              "rightValue": "faq",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "b201c302-d403-4e04-9f05-000000000006",
+      "name": "Intent Router",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1360, 260]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $json.chat_id }}",
+        "text": "={{ $json.draft_reply }}",
+        "additionalFields": {}
+      },
+      "id": "b201c302-d403-4e04-9f05-000000000007",
+      "name": "Send AI Draft Reply",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [1620, 160]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $env.SUPPORT_ADMIN_CHAT_ID }}",
+        "text": "={{ 'Escalation [' + $json.escalation_reason + '] from @' + $json.username + ':\\n' + $json.original_text }}",
+        "additionalFields": {}
+      },
+      "id": "b201c302-d403-4e04-9f05-000000000008",
+      "name": "Escalate to Human Operator",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [1620, 380]
+    }
+  ],
+  "connections": {
+    "Telegram Message Trigger": {
+      "main": [
+        [
+          {
+            "node": "Check Update Idempotency",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Update Idempotency": {
+      "main": [
+        [
+          {
+            "node": "Skip Duplicate Updates",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Skip Duplicate Updates": {
+      "main": [
+        [
+          {
+            "node": "Classify Support Intent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classify Support Intent": {
+      "main": [
+        [
+          {
+            "node": "Parse Router Decision",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Router Decision": {
+      "main": [
+        [
+          {
+            "node": "Intent Router",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Intent Router": {
+      "main": [
+        [
+          {
+            "node": "Send AI Draft Reply",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Escalate to Human Operator",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false
+}
